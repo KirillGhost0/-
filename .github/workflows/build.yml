@@ -1,4 +1,4 @@
-name: Build Engineering Handbook (ZIP FIX)
+name: Build Engineering Handbook (0.5.1 COMPILE FIX)
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
               except (BadZipFile, OSError, UnicodeError) as e:
                   print(f'Skipping {p.name}: {e}', flush=True)
           if not matches:
-              raise SystemExit('::error::Upload the Engineering Handbook 0.5.1 source ZIP to the repository (Code -> Add file -> Upload files -> Commit changes). Do not unzip it.')
+              raise SystemExit('::error::Upload the Engineering Handbook 0.5.1 source ZIP to the repository. Do not unzip it.')
           preferred = [p for p in matches if p.name == 'handbook-source.zip']
           if len(matches) > 1 and len(preferred) != 1:
               raise SystemExit('::error::Multiple Handbook source ZIPs found. Keep just one or name the desired one handbook-source.zip.')
@@ -51,6 +51,202 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+      - name: Patch the two Java compilation errors
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/HandbookPatch.java" <<'JAVA'
+          import com.sun.source.tree.*;
+          import com.sun.source.util.*;
+          import javax.tools.*;
+          import java.nio.file.*;
+          import java.util.*;
+          import java.util.regex.*;
+
+          public class HandbookPatch {
+              record Edit(int start, int end, String replacement) {}
+              static class Source implements AutoCloseable {
+                  final Path path;
+                  final String text;
+                  final StandardJavaFileManager files;
+                  final CompilationUnitTree unit;
+                  final SourcePositions positions;
+                  final List<Edit> edits = new ArrayList<>();
+                  Source(Path path) throws Exception {
+                      this.path = path;
+                      text = Files.readString(path);
+                      var compiler = ToolProvider.getSystemJavaCompiler();
+                      if (compiler == null) throw new IllegalStateException("JDK required");
+                      var diagnostics = new DiagnosticCollector<JavaFileObject>();
+                      files = compiler.getStandardFileManager(diagnostics, null, null);
+                      var task = (JavacTask) compiler.getTask(null, files, diagnostics,
+                          List.of("-proc:none", "--release", "17"), null,
+                          files.getJavaFileObjectsFromPaths(List.of(path)));
+                      unit = task.parse().iterator().next();
+                      positions = Trees.instance(task).getSourcePositions();
+                      for (var d : diagnostics.getDiagnostics())
+                          if (d.getKind() == Diagnostic.Kind.ERROR)
+                              throw new IllegalStateException("Syntax error: " + d);
+                  }
+                  int start(Tree t) { return (int) positions.getStartPosition(unit, t); }
+                  int end(Tree t) { return (int) positions.getEndPosition(unit, t); }
+                  long line(int p) { return unit.getLineMap().getLineNumber(p); }
+                  int namePosition(VariableTree v) {
+                      int a = start(v), b = end(v);
+                      if (v.getType() != null && end(v.getType()) >= a) a = end(v.getType());
+                      if (v.getInitializer() != null) b = start(v.getInitializer());
+                      var matcher = Pattern.compile("\\b" + Pattern.quote(v.getName().toString()) + "\\b").matcher(text);
+                      matcher.region(a, b);
+                      int found = -1;
+                      while (matcher.find()) found = matcher.start();
+                      if (found < 0) throw new IllegalStateException("Cannot locate declaration: " + v);
+                      return found;
+                  }
+                  void replace(int a, String old, String replacement) {
+                      if (a < 0 || !text.startsWith(old, a)) throw new IllegalStateException("Unexpected source near " + a);
+                      edits.add(new Edit(a, a + old.length(), replacement));
+                  }
+                  void save() throws Exception {
+                      edits.sort(Comparator.comparingInt(Edit::start).reversed());
+                      var result = new StringBuilder(text);
+                      int previous = text.length();
+                      for (var e : edits) {
+                          if (e.end() > previous) throw new IllegalStateException("Overlapping edits");
+                          result.replace(e.start(), e.end(), e.replacement());
+                          previous = e.start();
+                      }
+                      Files.writeString(path, result);
+                      System.out.println(path.getFileName() + ": applied " + edits.size() + " edits");
+                  }
+                  public void close() throws Exception { files.close(); }
+              }
+              static void calculator(Path path) throws Exception {
+                  final String old = "rebuildWidgets", replacement = "rebuildCalculatorWidgets";
+                  try (var s = new Source(path)) {
+                      if (s.text.contains(replacement)) throw new IllegalStateException("Unexpected existing calculator replacement name");
+                      int[] declarations = {0};
+                      new TreeScanner<Void,Void>() {
+                          @Override public Void visitMethod(MethodTree t, Void p) {
+                              if (t.getName().contentEquals(old) && t.getParameters().isEmpty()) {
+                                  int from = s.end(t.getReturnType()), to = t.getBody() == null ? s.end(t) : s.start(t.getBody());
+                                  var m = Pattern.compile("\\b" + old + "\\s*\\(").matcher(s.text);
+                                  m.region(from,to);
+                                  if (!m.find()) throw new IllegalStateException("Calculator declaration not found");
+                                  s.replace(m.start(), old, replacement);
+                                  for (var annotation : t.getModifiers().getAnnotations()) {
+                                      String annotationName = annotation.getAnnotationType().toString();
+                                      if (annotationName.equals("Override") || annotationName.equals("java.lang.Override")) {
+                                          int a = s.start(annotation), b = s.end(annotation);
+                                          s.edits.add(new Edit(a, b, ""));
+                                      }
+                                  }
+                                  declarations[0]++;
+                              }
+                              return super.visitMethod(t,p);
+                          }
+                          @Override public Void visitMethodInvocation(MethodInvocationTree t, Void p) {
+                              Tree select = t.getMethodSelect();
+                              if (t.getArguments().isEmpty() && (select instanceof IdentifierTree id && id.getName().contentEquals(old)
+                                  || select instanceof MemberSelectTree m && m.getIdentifier().contentEquals(old) && m.getExpression().toString().equals("this"))) {
+                                  s.replace(s.end(select) - old.length(), old, replacement);
+                              }
+                              return super.visitMethodInvocation(t,p);
+                          }
+                          @Override public Void visitMemberReference(MemberReferenceTree t, Void p) {
+                              if (t.getName().contentEquals(old) && t.getQualifierExpression().toString().equals("this"))
+                                  s.replace(s.end(t) - old.length(), old, replacement);
+                              return super.visitMemberReference(t,p);
+                          }
+                      }.scan(s.unit,null);
+                      if (declarations[0] != 1) throw new IllegalStateException("Expected exactly one calculator method declaration");
+                      s.save();
+                  }
+                  try (var ignored = new Source(path)) {}
+              }
+              static void blueprint(Path path) throws Exception {
+                  final String old = "k", replacement = "handbookTickLocalKey";
+                  try (var s = new Source(path)) {
+                      if (s.text.contains(replacement)) throw new IllegalStateException("Unexpected existing blueprint replacement name");
+                      List<TreePath> candidates = new ArrayList<>();
+                      new TreePathScanner<Void,Void>() {
+                          @Override public Void visitVariable(VariableTree t, Void p) {
+                              if (t.getName().contentEquals(old) && s.line(s.namePosition(t)) == 102) {
+                                  for (TreePath cursor = getCurrentPath().getParentPath(); cursor != null; cursor = cursor.getParentPath()) {
+                                      if (cursor.getLeaf() instanceof MethodTree m) {
+                                          if (m.getName().contentEquals("tick")) candidates.add(getCurrentPath());
+                                          break;
+                                      }
+                                  }
+                              }
+                              return super.visitVariable(t,p);
+                          }
+                      }.scan(s.unit,null);
+                      if (candidates.size() != 1) throw new IllegalStateException("Expected one declaration of k in tick on line 102; found " + candidates.size());
+                      var candidate = candidates.get(0);
+                      var variable = (VariableTree) candidate.getLeaf();
+                      Tree parent = candidate.getParentPath().getLeaf();
+                      Tree scope;
+                      int after;
+                      if (parent instanceof BlockTree || parent instanceof ForLoopTree) {
+                          scope = parent;
+                          after = s.end(variable);
+                      } else if (parent instanceof EnhancedForLoopTree loop) {
+                          scope = loop.getStatement(); after = s.start(scope);
+                      } else if (parent instanceof LambdaExpressionTree lambda) {
+                          scope = lambda.getBody(); after = s.start(scope);
+                      } else if (parent instanceof CatchTree c) {
+                          scope = c.getBlock(); after = s.start(scope);
+                      } else {
+                          throw new IllegalStateException("Unsupported declaration scope: " + parent.getKind());
+                      }
+                      s.replace(s.namePosition(variable), old, replacement);
+                      new TreeScanner<Void,Void>() {
+                          @Override public Void visitVariable(VariableTree t, Void p) {
+                              if (t != variable && t.getName().contentEquals(old) && s.start(t) >= after)
+                                  throw new IllegalStateException("Another k declaration in affected scope; manual review required");
+                              return super.visitVariable(t,p);
+                          }
+                          @Override public Void visitIdentifier(IdentifierTree t, Void p) {
+                              int pos = s.start(t);
+                              if (pos >= after && t.getName().contentEquals(old)) s.replace(pos, old, replacement);
+                              return super.visitIdentifier(t,p);
+                          }
+                          @Override public Void visitClass(ClassTree t, Void p) {
+                              if (s.start(t) >= after) throw new IllegalStateException("Nested class in affected scope; manual review required");
+                              return super.visitClass(t,p);
+                          }
+                      }.scan(scope,null);
+                      System.out.println("Blueprint declaration scope: " + parent.getKind() + ", line " + s.line(s.namePosition(variable)));
+                      s.save();
+                  }
+                  try (var ignored = new Source(path)) {}
+              }
+              public static void main(String[] args) throws Exception {
+                  Path client = Path.of(args[0], "src/main/java/com/engineeringhandbook/client");
+                  calculator(client.resolve("CalculatorScreen.java"));
+                  blueprint(client.resolve("BlueprintSession.java"));
+              }
+          }
+          JAVA
+          if ! java "$RUNNER_TEMP/HandbookPatch.java" "$GITHUB_WORKSPACE/handbook-source"; then
+            echo '::error::Automatic patch could not safely match the source. See the Java excerpts below.'
+            client=handbook-source/src/main/java/com/engineeringhandbook/client
+            nl -ba "$client/CalculatorScreen.java" | sed -n '15,65p'
+            nl -ba "$client/BlueprintSession.java" | sed -n '70,135p'
+            exit 1
+          fi
+      - name: Archive patched source
+        run: |
+          python3 - <<'PY'
+          import shutil
+          shutil.make_archive('handbook-source-patched', 'zip', root_dir='handbook-source')
+          PY
+      - name: Upload patched source for recovery
+        uses: actions/upload-artifact@v6
+        with:
+          name: Engineering-Handbook-PATCHED-SOURCE
+          path: handbook-source-patched.zip
+          if-no-files-found: error
       - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.8'
@@ -60,7 +256,8 @@ jobs:
       - name: Check and build Forge mod
         working-directory: handbook-source
         run: gradle --no-daemon --stacktrace clean build
-      - uses: actions/upload-artifact@v6
+      - name: Upload compiled mod
+        uses: actions/upload-artifact@v6
         with:
           name: Engineering-Handbook-JAR
           path: handbook-source/build/libs/create-engineering-handbook-1.20.1-0.5.1-alpha.jar
