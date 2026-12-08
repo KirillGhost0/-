@@ -1,4 +1,4 @@
-name: Build Engineering Handbook from ZIP
+name: Build Engineering Handbook (ZIP FIX)
 on: [push, workflow_dispatch]
 permissions:
   contents: read
@@ -7,17 +7,51 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 50
     steps:
-      - uses: actions/checkout@v4
-      - name: Extract mod source
+      - uses: actions/checkout@v5
+      - name: Find and extract source ZIP
         run: |
-          mkdir -p handbook-source
-          unzip -q 'Create-Engineering-Handbook-1.20.1-v0.5.1-ALPHA-SOURCE.zip' -d handbook-source
-          test -f handbook-source/build.gradle
-      - uses: actions/setup-java@v4
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile, BadZipFile
+          root = Path.cwd()
+          candidates = sorted(p for p in root.rglob('*') if p.is_file() and p.suffix.lower() == '.zip' and '.git' not in p.relative_to(root).parts)
+          print('ZIP files in repository:', [str(p.relative_to(root)) for p in candidates], flush=True)
+          matches = []
+          for p in candidates:
+              try:
+                  with ZipFile(p) as z:
+                      names = set(z.namelist())
+                      if not {'build.gradle', 'settings.gradle', 'tools/validate_content.py', 'src/main/resources/META-INF/mods.toml'} <= names:
+                          continue
+                      build = z.read('build.gradle').decode('utf-8')
+                      if '0.5.1-alpha' in build and 'create-engineering-handbook-1.20.1' in build:
+                          matches.append(p)
+              except (BadZipFile, OSError, UnicodeError) as e:
+                  print(f'Skipping {p.name}: {e}', flush=True)
+          if not matches:
+              raise SystemExit('::error::Upload the Engineering Handbook 0.5.1 source ZIP to the repository (Code -> Add file -> Upload files -> Commit changes). Do not unzip it.')
+          preferred = [p for p in matches if p.name == 'handbook-source.zip']
+          if len(matches) > 1 and len(preferred) != 1:
+              raise SystemExit('::error::Multiple Handbook source ZIPs found. Keep just one or name the desired one handbook-source.zip.')
+          archive = preferred[0] if preferred else matches[0]
+          print(f'Using {archive.relative_to(root)}', flush=True)
+          target = root / 'handbook-source'
+          target.mkdir(exist_ok=True)
+          with ZipFile(archive) as z:
+              bad = z.testzip()
+              if bad:
+                  raise SystemExit(f'::error::Corrupt ZIP member: {bad}')
+              for name in z.namelist():
+                  if not (target / name).resolve().is_relative_to(target.resolve()):
+                      raise SystemExit('::error::Unsafe path in source ZIP')
+              z.extractall(target)
+          print('Source extracted successfully.', flush=True)
+          PY
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
         with:
           gradle-version: '8.8'
       - name: Validate bundled projects
@@ -26,7 +60,7 @@ jobs:
       - name: Check and build Forge mod
         working-directory: handbook-source
         run: gradle --no-daemon --stacktrace clean build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: Engineering-Handbook-JAR
           path: handbook-source/build/libs/create-engineering-handbook-1.20.1-0.5.1-alpha.jar
