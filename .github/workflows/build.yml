@@ -1,0 +1,33 @@
+name: Build Engineering Handbook from ZIP
+on: [push, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Extract mod source
+        run: |
+          mkdir -p handbook-source
+          unzip -q 'Create-Engineering-Handbook-1.20.1-v0.5.1-ALPHA-SOURCE.zip' -d handbook-source
+          test -f handbook-source/build.gradle
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.8'
+      - name: Validate bundled projects
+        working-directory: handbook-source
+        run: python3 tools/validate_content.py
+      - name: Check and build Forge mod
+        working-directory: handbook-source
+        run: gradle --no-daemon --stacktrace clean build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Engineering-Handbook-JAR
+          path: handbook-source/build/libs/create-engineering-handbook-1.20.1-0.5.1-alpha.jar
+          if-no-files-found: error
